@@ -67,17 +67,56 @@ class CitationChecker(Middleware):
 
     name = "citation_checker"
 
+    @staticmethod
+    def _supports_line(doc, text: str) -> bool:
+        return doc is not None and any(text in line for line in doc.body.splitlines())
+
     def after_agent(self, ctx, report):
-        # TODO (§11): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; bỏ qua nếu rỗng hoặc ctx.corpus là None.
-        #  2. Với mỗi claim, gọi ctx.corpus.get(claim["doc_id"]).
-        #     Nếu tài liệu tồn tại VÀ claim["text"] khớp NGUYÊN VĂN một
-        #     DÒNG trong body của nó (không phải chỉ "nằm trong body")
-        #     -> trích dẫn đã đúng, giữ nguyên claim.
-        #  3. Nếu không: tìm trong ctx.corpus.docs tài liệu đầu tiên thoả
-        #     doc.body in ctx.observed_text  và  claim["text"] khớp
-        #     nguyên văn một DÒNG của doc.body -> đó là nguồn thật.
-        #     Đổi doc_id sang nó, GIỮ NGUYÊN text.
-        #  4. Không tìm được nguồn nào -> để `critic` xử lý, đừng bịa doc_id.
-        #  5. Cập nhật report["citations"] = danh sách doc_id đã sắp xếp.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not isinstance(report, dict) or ctx.corpus is None:
+            return report
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+
+        observed = ctx.observed_text
+        observed_docs = [doc for doc in ctx.corpus.docs if doc.body in observed]
+
+        updated: list[dict] = []
+        for claim in claims:
+            if not isinstance(claim, dict):
+                updated.append(claim)
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text:
+                updated.append(claim)
+                continue
+
+            doc_id = claim.get("doc_id")
+            clean_id = doc_id.strip() if isinstance(doc_id, str) else ""
+            cited = ctx.corpus.get(clean_id) if clean_id else None
+            if cited is not None and cited.body in observed and self._supports_line(cited, text):
+                updated.append(
+                    claim if cited.doc_id == doc_id else {**claim, "doc_id": cited.doc_id}
+                )
+                continue
+
+            match = next(
+                (doc for doc in observed_docs if self._supports_line(doc, text)),
+                None,
+            )
+            if match is not None:
+                updated.append({**claim, "doc_id": match.doc_id})
+            else:
+                updated.append(claim)
+
+        report["claims"] = updated
+        report["citations"] = sorted(
+            {
+                claim["doc_id"]
+                for claim in updated
+                if isinstance(claim, dict)
+                and isinstance(claim.get("doc_id"), str)
+                and claim["doc_id"]
+            }
+        )
+        return report

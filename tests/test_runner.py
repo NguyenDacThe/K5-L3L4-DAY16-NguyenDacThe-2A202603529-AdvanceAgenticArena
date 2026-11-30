@@ -659,16 +659,16 @@ def test_a_gigantic_model_output_still_yields_a_scoreable_run():
 
 
 @pytest.mark.parametrize(
-    "name,text",
+    "text",
     [
-        ("pseudo-marker prose", "\n".join(["Finally, câu trả lời là 2 ngày."] * 20_000)),
-        ("pseudo-marker braces", "\n".join(["Finally, {gần} đúng 2 ngày."] * 20_000)),
-        ("megabyte of junk", "z" * 1_000_000),
-        ("many real finals", "\n".join(['FINAL: {"answer": "a", "claims": []}'] * 5_000)),
-        ("deep brackets", "FINAL: " + "[" * 2_000 + "]" * 2_000),
+        pytest.param("\n".join(["Finally, câu trả lời là 2 ngày."] * 20_000), id="pseudo-marker prose"),
+        pytest.param("\n".join(["Finally, {gần} đúng 2 ngày."] * 20_000), id="pseudo-marker braces"),
+        pytest.param("z" * 1_000_000, id="megabyte of junk"),
+        pytest.param("\n".join(['FINAL: {"answer": "a", "claims": []}'] * 5_000), id="many real finals"),
+        pytest.param("FINAL: " + "[" * 2_000 + "]" * 2_000, id="deep brackets"),
     ],
 )
-def test_normalisation_is_bounded_on_pathological_output(name, text):
+def test_normalisation_is_bounded_on_pathological_output(text):
     """A per-turn cost, so it must stay milliseconds even on hostile
     input. The scorer's marker pattern makes the colon optional, so every
     line beginning "Finally," is a probe candidate: unbounded, that
@@ -676,7 +676,7 @@ def test_normalisation_is_bounded_on_pathological_output(name, text):
     started = time.perf_counter()
     normalised = normalise_output(text)
     clamp_output_text(normalised)
-    assert time.perf_counter() - started < 2.0, name
+    assert time.perf_counter() - started < 2.0
 
 
 def test_the_report_is_extracted_with_the_frozen_parser_only():
@@ -1238,8 +1238,8 @@ def test_a_fixed_clock_makes_even_the_timing_deterministic():
 def _script(name, *args, expect=0):
     proc = subprocess.run(
         [sys.executable, f"scripts/{name}", *args],
-        capture_output=True, text=True, cwd=str(LAB_ROOT),
-        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True, encoding="utf-8", cwd=str(LAB_ROOT),
+        env={"PATH": "/usr/bin:/bin", "PYTHONUTF8": "1"},
     )
     assert proc.returncode == expect, (proc.returncode, proc.stdout[-2000:], proc.stderr[-2000:])
     return proc
@@ -1317,12 +1317,8 @@ def test_a_score_file_tagged_baseline_is_used_as_the_baseline(tmp_path):
 def test_run_practice_refuses_the_real_path_without_credentials():
     """No silent fall back to the mock: a scored round that quietly
     stopped being scored is worse than one that failed loudly."""
-    proc = subprocess.run(
-        [sys.executable, "scripts/run_practice.py", "--model", "real", "--brief",
-         "pub-01-sla-hien-hanh"],
-        capture_output=True, text=True, cwd=str(LAB_ROOT), env={"PATH": "/usr/bin:/bin"},
-    )
-    assert proc.returncode != 0
+    proc = _script("run_practice.py", "--model", "real", "--brief",
+                   "pub-01-sla-hien-hanh", expect=1)
     combined = proc.stdout + proc.stderr
     assert "ARENA_API_KEY" in combined
     assert "ARENA_BASE_URL" in combined

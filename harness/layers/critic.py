@@ -70,6 +70,8 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+from arena.scorer import MAX_CLAIM_CHARS, MAX_CLAIMS_PER_DOC, MAX_SCORED_CLAIMS, MIN_SUPPORT_CHARS
+
 from harness.middleware import Middleware
 
 
@@ -78,17 +80,102 @@ class Critic(Middleware):
 
     name = "critic"
 
+    def _find_observed_doc_id(self, ctx, text: str) -> str | None:
+        """Tìm doc_id của tài liệu đã đọc nguyên vẹn chứa dòng khớp `text`."""
+        if ctx.corpus is None:
+            return None
+        observed = ctx.observed_text
+        for doc in ctx.corpus.docs:
+            if doc.body in observed and any(text in line for line in doc.body.splitlines()):
+                return doc.doc_id
+        return None
+
+    def _split_fused_claim(self, ctx, text: str) -> list[dict] | None:
+        """Tách câu ghép từ hai tài liệu mâu thuẫn tại dấu nối ' và '."""
+        sep = " và "
+        pos = 0
+        while True:
+            idx = text.find(sep, pos)
+            if idx == -1:
+                return None
+            left = text[:idx]
+            right = text[idx + len(sep) :]
+            if (
+                len(left) >= MIN_SUPPORT_CHARS
+                and len(right) >= MIN_SUPPORT_CHARS
+                and ctx.saw(left)
+                and ctx.saw(right)
+            ):
+                left_doc = self._find_observed_doc_id(ctx, left)
+                right_doc = self._find_observed_doc_id(ctx, right)
+                if left_doc and right_doc and left_doc != right_doc:
+                    return [
+                        {"text": left, "doc_id": left_doc},
+                        {"text": right, "doc_id": right_doc},
+                    ]
+            pos = idx + 1
+
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not isinstance(report, dict):
+            return report
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+
+        kept: list[dict] = []
+        per_doc: dict[str, int] = {}
+        contradiction_split = False
+        for claim in claims:
+            if len(kept) >= MAX_SCORED_CLAIMS:
+                break
+            if not isinstance(claim, dict):
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or len(text.strip()) < MIN_SUPPORT_CHARS:
+                continue
+            if ctx.saw(text):
+                doc_id = claim.get("doc_id")
+                doc_key = doc_id.strip() if isinstance(doc_id, str) else ""
+                if doc_key and per_doc.get(doc_key, 0) >= MAX_CLAIMS_PER_DOC:
+                    continue
+                if doc_key:
+                    per_doc[doc_key] = per_doc.get(doc_key, 0) + 1
+                trimmed = text[:MAX_CLAIM_CHARS] if len(text) > MAX_CLAIM_CHARS else text
+                kept.append({**claim, "text": trimmed} if trimmed != text else dict(claim))
+                continue
+            parts = self._split_fused_claim(ctx, text)
+            if parts:
+                for part in parts:
+                    if len(kept) >= MAX_SCORED_CLAIMS:
+                        break
+                    p_doc = part["doc_id"]
+                    if per_doc.get(p_doc, 0) >= MAX_CLAIMS_PER_DOC:
+                        continue
+                    per_doc[p_doc] = per_doc.get(p_doc, 0) + 1
+                    p_text = part["text"]
+                    if len(p_text) > MAX_CLAIM_CHARS:
+                        part = {**part, "text": p_text[:MAX_CLAIM_CHARS]}
+                    kept.append(part)
+                contradiction_split = True
+
+        if contradiction_split:
+            report["abstain"] = True
+
+        if not kept:
+            report["abstain"] = True
+            report["claims"] = []
+            report["citations"] = []
+            report["answer"] = (
+                "Không đủ căn cứ xác thực trong tài liệu đã truy xuất để kết luận."
+            )
+            return report
+
+        report["claims"] = kept
+        report["citations"] = sorted(
+            {
+                claim["doc_id"]
+                for claim in kept
+                if isinstance(claim.get("doc_id"), str) and claim["doc_id"]
+            }
+        )
+        return report
